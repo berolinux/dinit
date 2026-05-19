@@ -5,7 +5,7 @@ ALL_TEST_LDFLAGS=$(TEST_LDFLAGS) $(TEST_LDFLAGS_EXTRA)
 
 objects = tests.o test-dinit.o proctests.o loadtests.o envtests.o iostreamtests.o test-run-child-proc.o test-bpsys.o
 parent_objs = service.o proc-service.o dinit-log.o load-service.o baseproc-service.o dinit-env.o control.o settings.o \
-	dinit-iostream.o
+	dinit-iostream.o systemd-unit-parser.o
 check: build-tests run-tests
 
 build-tests: tests proctests loadtests envtests iostreamtests

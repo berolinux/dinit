@@ -10,11 +10,12 @@ ifeq ($(BUILD_SHUTDOWN),yes)
 endif
 
 dinit_objects = dinit.o load-service.o service.o proc-service.o baseproc-service.o control.o dinit-log.o \
-		dinit-main.o run-child-proc.o options-processing.o dinit-env.o settings.o dinit-iostream.o
+		dinit-main.o run-child-proc.o options-processing.o dinit-env.o settings.o dinit-iostream.o \
+		systemd-unit-parser.o
 
-objects = $(dinit_objects) dinitctl.o dinit-check.o shutdown.o dinit-monitor.o dinit-client.o
+objects = $(dinit_objects) dinitctl.o dinit-check.o shutdown.o dinit-monitor.o dinit-client.o systemctl.o
 
-all: dinit dinitctl dinit-check dinit-monitor $(SHUTDOWN)
+all: dinit dinitctl dinit-check dinit-monitor systemctl $(SHUTDOWN)
 
 ../mconfig:
 	@echo "*** No mconfig, please run make from top level"
@@ -31,6 +32,9 @@ dinit-check: dinit-check.o options-processing.o settings.o dinit-iostream.o dini
 
 dinit-monitor: dinit-monitor.o
 	$(CXX) -o dinit-monitor dinit-monitor.o $(ALL_LDFLAGS)
+
+systemctl: systemctl.o
+	$(CXX) -o systemctl systemctl.o $(ALL_LDFLAGS)
 
 $(SHUTDOWN_PREFIX)shutdown: shutdown.o
 	$(CXX) -o $(SHUTDOWN_PREFIX)shutdown shutdown.o $(ALL_LDFLAGS)
@@ -51,7 +55,7 @@ run-cppcheck:
 
 install: all
 	install -d $(DESTDIR)$(BINDIR)
-	install $(STRIPOPTS) dinit dinitctl dinit-check dinit-monitor $(DESTDIR)$(BINDIR)
+	install $(STRIPOPTS) dinit dinitctl dinit-check dinit-monitor systemctl $(DESTDIR)$(BINDIR)
 ifeq ($(BUILD_SHUTDOWN),yes)
 	install -d $(DESTDIR)$(SBINDIR)
 	install $(STRIPOPTS) $(SHUTDOWN) $(DESTDIR)$(SBINDIR)
@@ -63,7 +67,7 @@ endif
 
 clean:
 	rm -f *.o *.d
-	rm -f dinit dinitctl dinit-check $(SHUTDOWN_PREFIX)shutdown dinit-monitor
+	rm -f dinit dinitctl dinit-check $(SHUTDOWN_PREFIX)shutdown dinit-monitor systemctl
 	$(MAKE) -C tests clean
 	$(MAKE) -C igr-tests clean
 

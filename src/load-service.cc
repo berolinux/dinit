@@ -20,6 +20,7 @@
 #include "dinit-util.h"
 #include "dinit-utmp.h"
 #include "dinit-iostream.h"
+#include "systemd-unit-parser.h"
 
 using string = std::string;
 using string_iterator = std::string::iterator;
@@ -87,6 +88,379 @@ static void process_dep_dir(dirload_service_set &sset,
     }
 
     closedir(depdir);
+}
+
+// Standard systemd directories for system services (searched in order)
+static const char *systemd_system_dirs[] = {
+    "/etc/systemd/system",
+    "/run/systemd/system",
+    "/usr/local/lib/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+    nullptr
+};
+
+// Standard systemd directories for user services (searched in order)
+static const char *systemd_user_dirs[] = {
+    // Per-user dirs are handled dynamically; these are the global user dirs
+    "/etc/systemd/user",
+    "/run/systemd/user",
+    "/usr/local/lib/systemd/user",
+    "/usr/lib/systemd/user",
+    "/usr/local/share/systemd/user",
+    "/usr/share/systemd/user",
+    nullptr
+};
+
+// Try to find and open a systemd unit file for the given service name.
+// The service name may or may not have a .service/.target suffix.
+// Returns: pair of (parent_dir_fd, file_fd) on success, or (-1, errno) on failure.
+// Also fills in 'found_path' and 'found_unit_name' and 'is_user' on success.
+static std::pair<int,int> find_systemd_unit(const char *name, bool am_user_mode,
+        std::string &found_path, std::string &found_unit_name)
+{
+    // Build the list of candidate filenames
+    std::vector<std::string> candidates;
+    std::string sname = name;
+
+    if (is_systemd_unit_name(sname)) {
+        candidates.push_back(sname);
+    }
+    else {
+        // Try with .service suffix first, then .target
+        candidates.push_back(sname + ".service");
+        candidates.push_back(sname + ".target");
+    }
+
+    // Determine which set of directories to search
+    const char **dirs;
+    if (am_user_mode) {
+        dirs = systemd_user_dirs;
+    }
+    else {
+        dirs = systemd_system_dirs;
+    }
+
+    // Also check XDG user dirs for user mode
+    std::vector<std::string> extra_user_dirs;
+    if (am_user_mode) {
+        const char *xdg_config = getenv("XDG_CONFIG_HOME");
+        if (xdg_config && *xdg_config) {
+            extra_user_dirs.push_back(std::string(xdg_config) + "/systemd/user");
+        }
+        const char *home = getenv("HOME");
+        if (home && *home) {
+            extra_user_dirs.push_back(std::string(home) + "/.config/systemd/user");
+        }
+        const char *xdg_runtime = getenv("XDG_RUNTIME_DIR");
+        if (xdg_runtime && *xdg_runtime) {
+            extra_user_dirs.push_back(std::string(xdg_runtime) + "/systemd/user");
+        }
+    }
+
+    for (auto &candidate : candidates) {
+        // Search per-user dirs first (for user mode)
+        for (auto &udir : extra_user_dirs) {
+            std::string path = udir + "/" + candidate;
+            int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd != -1) {
+                found_path = path;
+                found_unit_name = candidate;
+                // Open parent dir
+                int dfd = open(udir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (dfd == -1) { close(fd); continue; }
+                return {dfd, fd};
+            }
+        }
+
+        // Search standard dirs
+        for (const char **dp = dirs; *dp != nullptr; dp++) {
+            std::string path = std::string(*dp) + "/" + candidate;
+            int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd != -1) {
+                found_path = path;
+                found_unit_name = candidate;
+                int dfd = open(*dp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (dfd == -1) { close(fd); continue; }
+                return {dfd, fd};
+            }
+        }
+    }
+
+    return {-1, ENOENT};
+}
+
+// Populate a service_settings_wrapper from a parsed systemd unit.
+// load_service_n: function to load dependencies by name
+// Returns true on success.
+template <typename load_svc_t>
+static bool populate_settings_from_systemd(
+    dinit_load::service_settings_wrapper<prelim_dep> &settings,
+    const systemd_unit_info &info,
+    const std::string &dinit_name,
+    load_svc_t load_service_n)
+{
+    using namespace dinit_load;
+
+    // Set service type
+    settings.service_type = systemd_to_dinit_type(info);
+
+    // ExecStart -> command
+    if (!info.exec_start.empty()) {
+        settings.command = info.exec_start;
+        // Build simple offset list (entire string is one part, then we split)
+        settings.command_offsets.clear();
+        // We need to split the command into parts for argument separation
+        std::string cmd = std::string(settings.command.c_str(), settings.command.length());
+        bool in_quote = false;
+        bool new_part = true;
+        unsigned part_start = 0;
+
+        for (unsigned ci = 0; ci <= cmd.size(); ci++) {
+            char c = (ci < cmd.size()) ? cmd[ci] : '\0';
+            if (c == '"' || c == '\'') {
+                in_quote = !in_quote;
+            }
+            else if ((c == ' ' || c == '\t' || c == '\0') && !in_quote) {
+                if (!new_part) {
+                    settings.command_offsets.emplace_back(part_start, ci);
+                    new_part = true;
+                }
+            }
+            else {
+                if (new_part) {
+                    part_start = ci;
+                    new_part = false;
+                }
+            }
+        }
+    }
+
+    // ExecStop -> stop-command
+    if (!info.exec_stop.empty()) {
+        settings.stop_command = info.exec_stop;
+        settings.stop_command_offsets.clear();
+        std::string cmd = std::string(settings.stop_command.c_str(), settings.stop_command.length());
+        bool in_quote = false;
+        bool new_part = true;
+        unsigned part_start = 0;
+        for (unsigned ci = 0; ci <= cmd.size(); ci++) {
+            char c = (ci < cmd.size()) ? cmd[ci] : '\0';
+            if (c == '"' || c == '\'') in_quote = !in_quote;
+            else if ((c == ' ' || c == '\t' || c == '\0') && !in_quote) {
+                if (!new_part) {
+                    settings.stop_command_offsets.emplace_back(part_start, ci);
+                    new_part = true;
+                }
+            }
+            else {
+                if (new_part) { part_start = ci; new_part = false; }
+            }
+        }
+    }
+
+    // forking type needs PIDFile
+    if (settings.service_type == service_type_t::BGPROCESS && !info.pid_file.empty()) {
+        settings.pid_file = info.pid_file;
+    }
+    // If bgprocess but no pid file specified, fall back to process type
+    if (settings.service_type == service_type_t::BGPROCESS && info.pid_file.empty()) {
+        settings.service_type = service_type_t::PROCESS;
+    }
+
+    // WorkingDirectory
+    if (!info.working_directory.empty()) {
+        std::string wd = info.working_directory;
+        // systemd supports ~ and -/path (- = ignore if missing)
+        if (!wd.empty() && wd[0] == '-') wd = wd.substr(1);
+        if (!wd.empty() && wd[0] == '~') {
+            const char *home = getenv("HOME");
+            if (home) wd = std::string(home) + wd.substr(1);
+        }
+        settings.working_dir = wd;
+    }
+
+    // User -> run-as
+    if (!info.user.empty()) {
+        // Store the user name; resolution happens later
+        try {
+            file_pos fpr("(systemd-unit)", 0);
+            file_pos_ref fpr_ref(fpr.get_file_name(), 0);
+            settings.run_as_uid = parse_uid_param(fpr_ref, info.user, dinit_name,
+                    "run-as", &settings.run_as_uid_gid);
+        }
+        catch (...) {
+            // Ignore user resolution failures for now
+        }
+    }
+
+    // EnvironmentFile
+    if (!info.environment_file.empty()) {
+        settings.env_file = info.environment_file;
+    }
+
+    // Restart policy
+    if (info.restart == "always") {
+        settings.auto_restart = auto_restart_mode::ALWAYS;
+    }
+    else if (info.restart == "on-failure" || info.restart == "on-abnormal"
+            || info.restart == "on-abort" || info.restart == "on-watchdog") {
+        settings.auto_restart = auto_restart_mode::ON_FAILURE;
+    }
+    else if (info.restart == "on-success") {
+        // dinit doesn't have on-success, use NEVER as closest
+        settings.auto_restart = auto_restart_mode::NEVER;
+    }
+    else {
+        // "no" or unset
+        settings.auto_restart = auto_restart_mode::NEVER;
+    }
+
+    // KillSignal
+    if (!info.kill_signal.empty()) {
+        std::string sig = info.kill_signal;
+        // Strip "SIG" prefix if present
+        if (sig.size() > 3 && sig.compare(0, 3, "SIG") == 0) {
+            sig = sig.substr(3);
+        }
+        int signo = signal_name_to_number(sig);
+        if (signo != -1) {
+            settings.term_signal = signo;
+        }
+    }
+
+    // KillMode=process -> signal-process-only
+    if (info.kill_mode == "process") {
+        settings.onstart_flags.signal_process_only = true;
+    }
+
+    // TimeoutStopSec
+    if (!info.timeout_stop_sec.empty() && info.timeout_stop_sec != "infinity") {
+        try {
+            double secs = std::stod(info.timeout_stop_sec);
+            settings.stop_timeout.tv_sec = (time_t)secs;
+            settings.stop_timeout.tv_nsec = (long)((secs - (double)settings.stop_timeout.tv_sec) * 1e9);
+        } catch (...) { }
+    }
+
+    // TimeoutStartSec
+    if (!info.timeout_start_sec.empty() && info.timeout_start_sec != "infinity") {
+        try {
+            double secs = std::stod(info.timeout_start_sec);
+            settings.start_timeout.tv_sec = (time_t)secs;
+            settings.start_timeout.tv_nsec = (long)((secs - (double)settings.start_timeout.tv_sec) * 1e9);
+        } catch (...) { }
+    }
+
+    // RestartSec
+    if (!info.restart_sec.empty()) {
+        try {
+            double secs = std::stod(info.restart_sec);
+            settings.restart_delay.tv_sec = (time_t)secs;
+            settings.restart_delay.tv_nsec = (long)((secs - (double)settings.restart_delay.tv_sec) * 1e9);
+        } catch (...) { }
+    }
+
+    // Nice
+    if (info.nice_is_set) {
+        settings.nice_is_set = true;
+        settings.nice = info.nice;
+    }
+
+    // OOMScoreAdjust
+    #if SUPPORT_OOM_ADJ
+    if (info.oom_score_adjust_is_set) {
+        settings.oom_adj_is_set = true;
+        settings.oom_adj = info.oom_score_adjust;
+    }
+    #endif
+
+    // Process dependencies. We strip .service/.target suffixes to get dinit names.
+    // Requires= -> depends-on (hard dependency)
+    for (auto &dep_name : info.requires_list) {
+        std::string dname = strip_unit_suffix(dep_name);
+        try {
+            settings.depends.emplace_back(load_service_n(dname), dependency_type::REGULAR);
+        }
+        catch (...) {
+            // If the dependency can't be loaded, log and continue
+        }
+    }
+
+    // BindsTo= -> depends-on (hard dependency, like Requires but stronger)
+    for (auto &dep_name : info.binds_to) {
+        std::string dname = strip_unit_suffix(dep_name);
+        try {
+            settings.depends.emplace_back(load_service_n(dname), dependency_type::REGULAR);
+        }
+        catch (...) { }
+    }
+
+    // Wants= -> waits-for (soft dependency)
+    for (auto &dep_name : info.wants) {
+        std::string dname = strip_unit_suffix(dep_name);
+        try {
+            settings.depends.emplace_back(load_service_n(dname), dependency_type::WAITS_FOR);
+        }
+        catch (...) { }
+    }
+
+    // After= -> after ordering constraint
+    for (auto &dep_name : info.after) {
+        std::string dname = strip_unit_suffix(dep_name);
+        settings.after_svcs.push_back(dname);
+    }
+
+    // Before= -> before ordering constraint
+    for (auto &dep_name : info.before) {
+        std::string dname = strip_unit_suffix(dep_name);
+        settings.before_svcs.push_back(dname);
+    }
+
+    // PartOf= is similar to BindsTo in the reverse direction; we model it as a soft dep
+    for (auto &dep_name : info.part_of) {
+        std::string dname = strip_unit_suffix(dep_name);
+        try {
+            settings.depends.emplace_back(load_service_n(dname), dependency_type::WAITS_FOR);
+        }
+        catch (...) { }
+    }
+
+    // For targets: they are grouping units (INTERNAL type, no command)
+    if (info.unit_type == systemd_unit_info::TARGET) {
+        settings.service_type = service_type_t::INTERNAL;
+    }
+
+    // For oneshot + RemainAfterExit, if we have a command, use scripted type
+    // (the service stays "started" after the script completes)
+    if (info.type == "oneshot" && info.remain_after_exit && !info.exec_start.empty()) {
+        settings.service_type = service_type_t::SCRIPTED;
+    }
+
+    // For notify type, set readiness notification via fd
+    if (info.type == "notify") {
+        // systemd uses NOTIFY_SOCKET; dinit uses a pipe fd.
+        // We set readiness_fd to the standard systemd NOTIFY convention.
+        // sd_notify typically writes to $NOTIFY_SOCKET, but dinit can use pipe fd.
+        // As a best-effort, we'll leave it at default (no special readiness).
+    }
+
+    return true;
+}
+
+// Check if we are in user mode based on the service directories being used
+static bool check_user_mode(const service_dir_pathlist &service_dirs)
+{
+    for (size_t i = 0; i < service_dirs.size(); i++) {
+        const char *dir = service_dirs[i].get_dir();
+        // If any directory contains "/user" suffix or is under a home dir, it's user mode
+        std::string d = dir;
+        if (d.find("/dinit.d/user") != std::string::npos ||
+            d.find("/.config/dinit.d") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
 }
 
 service_record * dirload_service_set::load_service(const char * name,
@@ -416,12 +790,38 @@ service_record *dirload_service_set::load_reload_service(const char *fullname,
         }
     }
 
+    // Track whether we loaded from a systemd unit file
+    bool loaded_from_systemd = false;
+    systemd_unit_info sd_info;
+    std::string sd_unit_path;
+    std::string sd_unit_name;
+
     if (sdf_fds.first == -1) {
-        if (fail_load_errno == 0) {
-            throw service_not_found(name);
+        // Native dinit service not found. Try systemd unit file directories.
+        bool am_user = check_user_mode(service_dirs);
+        auto sd_fds = find_systemd_unit(name.c_str(), am_user, sd_unit_path, sd_unit_name);
+
+        if (sd_fds.first != -1) {
+            // Found a systemd unit file
+            if (parse_systemd_unit(sd_fds.second, sd_unit_path, sd_info)) {
+                loaded_from_systemd = true;
+                sdf_fds.first = sd_fds.first;
+                sdf_fds.second = sd_fds.second;
+                service_filename = sd_unit_path;
+            }
+            else {
+                close(sd_fds.first);
+                close(sd_fds.second);
+            }
         }
-        else {
-            throw service_load_error(name, std::move(fail_load_path), fail_load_errno);
+
+        if (!loaded_from_systemd) {
+            if (fail_load_errno == 0) {
+                throw service_not_found(name);
+            }
+            else {
+                throw service_load_error(name, std::move(fail_load_path), fail_load_errno);
+            }
         }
     }
 
@@ -436,8 +836,15 @@ service_record *dirload_service_set::load_reload_service(const char *fullname,
         }
     }
 
-    service_file.set_fd(sdf_fds.second);
-    service_file.check_buf();
+    if (!loaded_from_systemd) {
+        service_file.set_fd(sdf_fds.second);
+        service_file.check_buf();
+    }
+    else {
+        // We already read the file in parse_systemd_unit; close the fd
+        close(sdf_fds.second);
+    }
+
     service_settings_wrapper<prelim_dep> settings;
     service_record *consumer_of_svc = nullptr;
 
@@ -499,6 +906,311 @@ service_record *dirload_service_set::load_reload_service(const char *fullname,
             throw;
         }
     }
+
+    if (loaded_from_systemd) {
+        // Populate settings from the parsed systemd unit info
+        try {
+            auto load_service_n = [&](const string &dep_name) -> service_record * {
+                try {
+                    return load_service(dep_name.c_str(), reload_svc, recursion_depth + 1);
+                }
+                catch (service_load_exc &sle) {
+                    // Dependency not found is not fatal for systemd compat
+                    log(loglevel_t::WARN, "Could not load dependency '", dep_name,
+                            "' for systemd service '", name, "': ", sle.exc_description);
+                    throw;
+                }
+            };
+
+            populate_settings_from_systemd(settings, sd_info, name, load_service_n);
+
+            auto report_err = [&](const char *msg){
+                throw service_load_exc(name, msg);
+            };
+
+            environment srv_env;
+            environment::env_map srv_envmap = main_env.build();
+
+            // Add environment variables from the systemd unit
+            for (auto &env_pair : sd_info.environment) {
+                std::string envar = env_pair.first + "=" + env_pair.second;
+                srv_env.set_var(std::move(envar));
+            }
+
+            // Fill user vars if needed
+            if (settings.export_passwd_vars) {
+                fill_environment_userinfo(settings.run_as_uid, name, srv_env);
+            }
+
+            if (!settings.env_file.empty()) {
+                try {
+                    read_env_file(settings.env_file.c_str(), AT_FDCWD, false, srv_env, true);
+                } catch (const std::system_error &se) {
+                    // EnvironmentFile failures are not fatal in systemd
+                    log(loglevel_t::WARN, "Could not load environment file for '", name,
+                            "': ", se.what());
+                    settings.env_file.clear();
+                }
+            }
+
+            srv_envmap = srv_env.build(main_env);
+            settings.finalise<true>(report_err, srv_envmap, argval);
+
+            if (reload_svc != nullptr) {
+                create_new_record = check_settings_for_reload(reload_svc, settings);
+            }
+
+            // Process "after" ordering constraints
+            for (const std::string &after_ent : settings.after_svcs) {
+                service_record *after_svc;
+                if (after_ent == name) continue; // skip self-references
+
+                after_svc = find_service(after_ent.c_str(), true);
+                if (after_svc != nullptr) {
+                    if (after_svc->check_is_loading()) continue; // skip cycles
+                }
+                if (after_svc == nullptr) {
+                    after_svc = new placeholder_service(this, after_ent);
+                    try {
+                        add_service(after_svc);
+                    }
+                    catch (...) {
+                        delete after_svc;
+                        throw;
+                    }
+                }
+
+                try {
+                    settings.depends.emplace_back(after_svc, dependency_type::AFTER);
+                }
+                catch (...) {
+                    if (after_svc->is_unrefd()) {
+                        remove_service(after_svc);
+                        delete after_svc;
+                    }
+                    throw;
+                }
+            }
+
+            // Process "before" ordering constraints
+            for (const std::string &before_ent : settings.before_svcs) {
+                service_record *before_svc;
+                if (before_ent == name) continue;
+
+                before_svc = find_service(before_ent.c_str(), true);
+                if (before_svc == nullptr) {
+                    try {
+                        before_svc = new placeholder_service(this, before_ent);
+                        add_service(before_svc);
+                    }
+                    catch (...) {
+                        delete before_svc;
+                        throw;
+                    }
+                }
+
+                before_deps.emplace_back(before_svc, reload_svc, dependency_type::BEFORE);
+            }
+
+            auto service_type = settings.service_type;
+
+            // Create service record from systemd-derived settings
+            if (service_type == service_type_t::PROCESS) {
+                std::vector<const char *> stop_arg_parts = separate_args(settings.stop_command, settings.stop_command_offsets);
+                process_service *rvalps;
+                if (create_new_record) {
+                    if (reload_svc != nullptr) check_cycle(settings.depends, reload_svc);
+                    rvalps = new process_service(this, string(fullname), std::move(settings.command),
+                            settings.command_offsets, settings.depends);
+                    settings.depends.clear();
+                }
+                else {
+                    rvalps = static_cast<process_service *>(reload_svc);
+                    update_command_and_dependencies(rvalps, settings, before_deps);
+                }
+                rval = rvalps;
+                rvalps->set_stop_command(std::move(settings.stop_command), std::move(stop_arg_parts));
+                rvalps->set_working_dir(std::move(settings.working_dir));
+                rvalps->set_env_file(std::move(settings.env_file));
+                rvalps->set_nice(settings.nice, settings.nice_is_set);
+                #if SUPPORT_OOM_ADJ
+                rvalps->set_oom_adj(settings.oom_adj, settings.oom_adj_is_set);
+                #endif
+                rvalps->set_rlimits(std::move(settings.rlimits));
+                rvalps->set_restart_interval(settings.restart_interval, settings.max_restarts);
+                rvalps->set_restart_delay(settings.restart_delay);
+                rvalps->set_stop_timeout(settings.stop_timeout);
+                rvalps->set_start_timeout(settings.start_timeout);
+                rvalps->set_extra_termination_signal(settings.term_signal);
+                rvalps->set_run_as_uid_gid(settings.run_as_uid, settings.run_as_gid);
+                rvalps->set_log_mode(settings.log_type);
+            }
+            else if (service_type == service_type_t::BGPROCESS) {
+                std::vector<const char *> stop_arg_parts = separate_args(settings.stop_command, settings.stop_command_offsets);
+                bgproc_service *rvalps;
+                if (create_new_record) {
+                    if (reload_svc != nullptr) check_cycle(settings.depends, reload_svc);
+                    rvalps = new bgproc_service(this, string(fullname), std::move(settings.command),
+                            settings.command_offsets, settings.depends);
+                    settings.depends.clear();
+                }
+                else {
+                    rvalps = static_cast<bgproc_service *>(reload_svc);
+                    update_command_and_dependencies(rvalps, settings, before_deps);
+                }
+                rval = rvalps;
+                rvalps->set_stop_command(std::move(settings.stop_command), std::move(stop_arg_parts));
+                rvalps->set_working_dir(std::move(settings.working_dir));
+                rvalps->set_env_file(std::move(settings.env_file));
+                rvalps->set_pid_file(std::move(settings.pid_file));
+                rvalps->set_nice(settings.nice, settings.nice_is_set);
+                #if SUPPORT_OOM_ADJ
+                rvalps->set_oom_adj(settings.oom_adj, settings.oom_adj_is_set);
+                #endif
+                rvalps->set_rlimits(std::move(settings.rlimits));
+                rvalps->set_restart_interval(settings.restart_interval, settings.max_restarts);
+                rvalps->set_restart_delay(settings.restart_delay);
+                rvalps->set_stop_timeout(settings.stop_timeout);
+                rvalps->set_start_timeout(settings.start_timeout);
+                rvalps->set_extra_termination_signal(settings.term_signal);
+                rvalps->set_run_as_uid_gid(settings.run_as_uid, settings.run_as_gid);
+                rvalps->set_log_mode(settings.log_type);
+            }
+            else if (service_type == service_type_t::SCRIPTED) {
+                std::vector<const char *> stop_arg_parts = separate_args(settings.stop_command, settings.stop_command_offsets);
+                scripted_service *rvalps;
+                if (create_new_record) {
+                    if (reload_svc != nullptr) check_cycle(settings.depends, reload_svc);
+                    rvalps = new scripted_service(this, string(fullname), std::move(settings.command),
+                            settings.command_offsets, settings.depends);
+                    settings.depends.clear();
+                }
+                else {
+                    rvalps = static_cast<scripted_service *>(reload_svc);
+                    update_command_and_dependencies(rvalps, settings, before_deps);
+                }
+                rval = rvalps;
+                rvalps->set_stop_command(std::move(settings.stop_command), std::move(stop_arg_parts));
+                rvalps->set_working_dir(std::move(settings.working_dir));
+                rvalps->set_env_file(std::move(settings.env_file));
+                rvalps->set_stop_timeout(settings.stop_timeout);
+                rvalps->set_start_timeout(settings.start_timeout);
+                rvalps->set_extra_termination_signal(settings.term_signal);
+                rvalps->set_run_as_uid_gid(settings.run_as_uid, settings.run_as_gid);
+                rvalps->set_log_mode(settings.log_type);
+            }
+            else {
+                // INTERNAL or TRIGGERED
+                if (create_new_record) {
+                    if (reload_svc != nullptr) check_cycle(settings.depends, reload_svc);
+                    rval = new service_record(this, string(fullname), service_type, settings.depends);
+                    settings.depends.clear();
+                }
+                else {
+                    rval = reload_svc;
+                    update_depenencies(rval, settings, before_deps);
+                }
+            }
+
+            rval->set_auto_restart(settings.auto_restart);
+            rval->set_smooth_recovery(settings.smooth_recovery);
+            rval->set_flags(settings.onstart_flags);
+            rval->set_chain_to(std::move(settings.chain_to_name));
+            rval->set_environment(std::move(srv_env));
+            rval->set_file_mod_time(mod_time);
+
+            if (reload_svc != nullptr && create_new_record) {
+                rval->set_dep_depth(reload_svc->get_dep_depth());
+            }
+
+            if (create_new_record) {
+                auto &dept_list = rval->get_dependents();
+                unsigned added_dependents = 0;
+                try {
+                    for (auto &dept : before_deps) {
+                        dept_list.push_back(&dept);
+                        ++added_dependents;
+                    }
+                }
+                catch (...) {
+                    while (added_dependents > 0) {
+                        dept_list.pop_back();
+                        --added_dependents;
+                    }
+                    throw;
+                }
+
+                // Splice before dependencies
+                auto bi = before_deps.begin();
+                decltype(bi) bj;
+                while (bi != before_deps.end()) {
+                    bj = std::next(bi);
+                    bi->set_to(rval);
+                    auto &from_deps = bi->get_from()->get_dependencies();
+                    from_deps.splice(from_deps.end(), before_deps, bi);
+                    bi = bj;
+                }
+
+                service_record *orig_svc = (reload_svc != nullptr) ? reload_svc : dummy;
+
+                // Remove old "before" dependents
+                auto &reload_depts = orig_svc->get_dependents();
+                for (auto ri = reload_depts.begin(); ri != reload_depts.end(); ) {
+                    auto next_ri = std::next(ri);
+                    if ((*ri)->dep_type == dependency_type::BEFORE) {
+                        service_record *before_svc = (*ri)->get_from();
+                        before_svc->rm_dep(**ri);
+                        if (before_svc->get_type() == service_type_t::PLACEHOLDER && before_svc->is_unrefd()) {
+                            remove_service(before_svc);
+                            delete before_svc;
+                        }
+                    }
+                    ri = next_ri;
+                }
+
+                // Transfer dependents
+                auto first_new_before = dept_list.begin();
+                dept_list.splice(first_new_before, reload_depts);
+                for (auto &dept : dept_list) {
+                    dept->set_to(rval);
+                }
+
+                // Transfer before dependencies
+                auto &dep_list_prev = orig_svc->get_dependencies();
+                auto &dep_list = rval->get_dependencies();
+                for (auto di = dep_list_prev.begin(); di != dep_list_prev.end(); ) {
+                    if (di->dep_type == dependency_type::BEFORE) {
+                        di->set_from(rval);
+                        dep_list.splice(dep_list.end(), dep_list_prev, di++);
+                    }
+                    else {
+                        ++di;
+                    }
+                }
+
+                if (reload_svc != nullptr) {
+                    replace_service(reload_svc, rval);
+                    reload_svc->prepare_for_unload();
+                    delete reload_svc;
+                }
+                else if (dummy != nullptr) {
+                    replace_service(dummy, rval);
+                    dummy->prepare_for_unload();
+                    delete dummy;
+                    dummy = nullptr;
+                }
+            }
+
+            return rval;
+        }
+        catch (...) {
+            exception_cleanup();
+            throw;
+        }
+    }
+
+    // --- Native dinit service file loading path ---
+    {
 
     file_input_stack input_stack;
     input_stack.push(std::move(service_filename), std::move(service_file), sdf_parent_fd.release());
@@ -1046,13 +1758,13 @@ service_record *dirload_service_set::load_reload_service(const char *fullname,
         // TODO: remove this handling when we read all files via dinit-io
         exception_cleanup();
         // don't use sys_err.what() since libstdc++ sometimes includes class names (basic_filebuf):
-        std::string msg = input_stack.current_file_name() + ": " + sys_err.code().message();
+        std::string msg = service_filename + ": " + sys_err.code().message();
         throw service_load_exc(name, std::move(msg));
     }
     catch (dio::iostream_system_err &sys_err)
     {
         exception_cleanup();
-        std::string msg = input_stack.current_file_name() + ": " + strerror(sys_err.get_errno());
+        std::string msg = service_filename + ": " + strerror(sys_err.get_errno());
         throw service_load_exc(name, std::move(msg));
     }
     catch (std::length_error &len_err) {
@@ -1065,4 +1777,6 @@ service_record *dirload_service_set::load_reload_service(const char *fullname,
         exception_cleanup();
         throw;
     }
+
+    } // end of native dinit path scope
 }
